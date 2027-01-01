@@ -1,256 +1,32 @@
-const { sendLicenseEmail } = require("./email/sendLicenseEmail");
-const path = require("path");
-const fs = require("fs");
-const express = require("express");
-const cors = require("cors");
-const fetch = require("node-fetch");
-require("dotenv").config();
-
-function generateLicense(client) {
-  const suffix = Math.random()
-    .toString(36)
-    .substring(2, 8)
-    .toUpperCase();
-
-  return `TTMN-${client.toUpperCase()}-${Date.now()}-${suffix}`;
-}
-
-
+// TTMN independent development candidate. Do not deploy to production.
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const express = require('express');
+const fetch = require('node-fetch');
+require('dotenv').config();
 const app = express();
-app.use(cors());
-app.use((req, res, next) => {
-  if (req.originalUrl === "/stripe-webhook") {
-    next(); // leave raw body intact for Stripe
-  } else {
-    express.json()(req, res, next);
-  }
-});
-app.use(express.static("public"));
-app.get("/", (req, res) => {
-  res.redirect("/widget.html");
-});
-
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
-
-// ================================
-// LOAD TTMN KNOWLEDGE FILES
-// ================================
-const knowledgeDir = path.join(__dirname, "knowledge");
-
-let SYSTEM_PROMPT = "";
-try {
-  SYSTEM_PROMPT = fs
-    .readdirSync(knowledgeDir)
-    .filter(file => file.endsWith(".txt"))
-    .map(file => fs.readFileSync(path.join(knowledgeDir, file), "utf8"))
-    .join("\n\n");
-} catch (err) {
-  console.error("Failed to load knowledge files:", err);
-}
-const LICENSES_PATH = path.join(__dirname, "licenses.json");
-
-function loadLicenses() {
-  try {
-    const raw = fs.readFileSync(LICENSES_PATH, "utf8");
-    return JSON.parse(raw);
-  } catch (e) {
-    console.error("Could not load licenses.json:", e.message);
-    return {};
-  }
-}
-  
-// ================================
-// VERIFY LICENSE
-// ================================
-app.post("/verify-license", (req, res) => {
-  console.log("🔍 VERIFY LICENSE PAYLOAD:", req.body);
-
-  const { client, license } = req.body || {};
-
-  if (!client || !license) {
-    return res.status(400).json({
-      valid: false,
-      reason: "missing_client_or_license",
-    });
-  }
-
-  const licenses = loadLicenses();
-  const record = licenses[String(client).toLowerCase()];
-
-  if (!record) {
-    return res.json({ valid: false, reason: "client_not_found" });
-  }
-
-  if (record.status !== "active") {
-    return res.json({ valid: false, reason: "inactive" });
-  }
-
-  if (record.license !== license) {
-    return res.json({ valid: false, reason: "bad_key" });
-  }
-
-  return res.json({ valid: true });
-});
-
-// ================================
-// CREATE LICENSE (WIX CALLS THIS)
-// ================================
-app.post("/create-license", async (req, res) => {
-  const { email, client, orderId } = req.body || {};
-
-  if (!client || !email) {
-    return res.status(400).json({ error: "missing_client_or_email" });
-  }
-
-  const licenses = loadLicenses();
-  const licenseKey = generateLicense(client);
-
-  licenses[String(client).toLowerCase()] = {
-    license: licenseKey,
-    status: "active",
-    email,
-    orderId: orderId || null,
-    created: new Date().toISOString(),
-  };
-
-  fs.writeFileSync(LICENSES_PATH, JSON.stringify(licenses, null, 2));
-
-  console.log("✅ License created:", licenseKey, "for", email);
-  await sendLicenseEmail({
-  email: email,
-  license: licenseKey,
-  client: client,
-  orderId: orderId
-});
-
-  return res.json({ license: licenseKey });
-});
-
-app.post("/stripe-webhook", express.raw({ type: "application/json" }), (req, res) => {
-  let event;
-
-  try {
-event = JSON.parse(req.body.toString());  } catch (err) {
-    return res.status(400).send("Invalid payload");
-  }
-
-  if (event.type === "checkout.session.completed") {
-    const session = event.data.object;
-
-    const client =
-      session.metadata?.client ||
-      session.customer_email?.split("@")[0];
-
-    if (client) {
-      const licenses = loadLicenses();
-      const licenseKey = generateLicense(client);
-
-      licenses[client.toLowerCase()] = {
-        license: licenseKey,
-        status: "active",
-        created: new Date().toISOString()
-      };
-
-      fs.writeFileSync(LICENSES_PATH, JSON.stringify(licenses, null, 2));
-
-      console.log("License created for:", client);
-    }
-  }
-
-  res.json({ received: true });
-});
-
-// ================================
-// MAIN API ENDPOINT
-// ================================
-app.post("/ttmn", async (req, res) => {
-  const { message, history } = req.body;
-
-  if (!message || typeof message !== "string") {
-    return res.status(400).json({
-      reply: "Please enter a message to continue."
-    });
-  }
-
-  const messages = [
-    { role: "system", content: SYSTEM_PROMPT },
-    ...(Array.isArray(history) ? history : []),
-    { role: "user", content: message }
-  ];
-
-  try {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${OPENAI_API_KEY}`
-      },
-      body: JSON.stringify({
-        model: "gpt-4o-mini",
-        temperature: 0.4,
-        messages
-      })
-    });
-
-    if (!response.ok) {
-      throw new Error(`OpenAI API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-
-    return res.json({
-      reply: data?.choices?.[0]?.message?.content || "No response generated."
-    });
-
-  } catch (err) {
-    console.error("OpenAI failure:", err.message);
-
-    return res.json({
-      reply:
-        "TTMN is temporarily unavailable due to high demand. Please try again shortly."
-    });
-  }
-});
-
-// ================================
-// HEALTH CHECK
-// ================================
-app.get("/health", (req, res) => {
-  res.send("TTMN backend is running.");
-});
-
-app.get("/test-email", async (req, res) => {
-  try {
-    const to = req.query.email || "Marshae85@gmail.com";
-
-    const result = await sendLicenseEmail({
-      email: to,
-      license: "TEST-LICENSE-123",
-      client: "ybyb",
-      orderId: "TEST-ORDER",
-    });
-
-    // Resend returns an object like { id: "email_id" } on success
-    console.log("✅ RESEND RESULT:", result);
-
-    return res.json({
-      ok: true,
-      to,
-      resend: result,
-    });
-  } catch (err) {
-    console.error("❌ RESEND ERROR:", err);
-
-    return res.status(500).json({
-      ok: false,
-      error: err?.message || String(err),
-    });
-  }
-});
-// ================================
-// START SERVER
-// ================================
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`TTMN backend running on port ${PORT}`);
-});
+app.disable('x-powered-by');
+app.use(express.json({limit:'64kb'}));
+const licensePath = process.env.TTMN_LICENSE_FILE;
+const secret = process.env.TTMN_SESSION_SECRET;
+if (!licensePath || !secret || secret.length < 32) throw new Error('Configure private TTMN_LICENSE_FILE and TTMN_SESSION_SECRET (32+ characters).');
+const publicDir = path.join(__dirname,'public');
+app.use(express.static(publicDir));
+app.get('/', (_,res)=>res.redirect('/buddy.html'));
+app.get('/health',(_,res)=>res.send('TTMN backend is running.'));
+const knowledgeDir = path.join(__dirname,'knowledge');
+const SYSTEM_PROMPT = fs.readdirSync(knowledgeDir).filter(f=>f.endsWith('.txt')).map(f=>fs.readFileSync(path.join(knowledgeDir,f),'utf8')).join('\n\n');
+function records(){return JSON.parse(fs.readFileSync(licensePath,'utf8'));}
+function equal(a,b){const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length && crypto.timingSafeEqual(x,y);}
+function sign(s){return crypto.createHmac('sha256',secret).update(s).digest('base64url');}
+function cookie(req){return (req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('ttmn_session='))?.slice(13);}
+function session(req){try{const [body,sig,...extra]=(cookie(req)||'').split('.');if(extra.length||!body||!sig||!equal(sign(body),sig))return null;const p=JSON.parse(Buffer.from(body,'base64url'));const r=records()[p.client];if(p.exp<=Date.now()||!r||r.status!=='active'||r.keyHash!==p.keyHash)return null;return {client:p.client,role:r.role==='owner'?'owner':'client'};}catch{return null;}}
+const cookieOptions={httpOnly:true,secure:true,sameSite:'strict',path:'/'};
+const attempts=new Map();
+function limit(req,res,next){const now=Date.now();for(const [k,v] of attempts)if(v.until<=now)attempts.delete(k);const k=req.ip;const v=attempts.get(k)||{count:0,until:now+60000};v.count++;attempts.set(k,v);if(v.count>10)return res.status(429).json({valid:false,reason:'try_later'});next();}
+app.post('/verify-license',limit,(req,res)=>{try{const {client,license}=req.body||{};if(typeof client!=='string'||typeof license!=='string'||client.length>128||license.length>256)return res.status(400).json({valid:false});const id=client.trim().toLowerCase();const r=records()[id];const hash=crypto.createHash('sha256').update(license).digest('hex');if(!r||r.status!=='active'||!equal(r.keyHash,hash))return res.status(401).json({valid:false,reason:'invalid_credentials'});const body=Buffer.from(JSON.stringify({client:id,keyHash:hash,exp:Date.now()+8*3600000})).toString('base64url');res.cookie('ttmn_session',body+'.'+sign(body),{...cookieOptions,maxAge:8*3600000});return res.json({valid:true,role:r.role==='owner'?'owner':'client'});}catch{return res.status(503).json({valid:false,reason:'license_service_unavailable'});}});
+app.get('/session',(req,res)=>{const s=session(req);res.status(s?200:401).json(s?{valid:true,...s}:{valid:false});});
+app.post('/logout',(_,res)=>{res.clearCookie('ttmn_session',cookieOptions);res.json({ok:true});});
+app.post('/ttmn',async(req,res)=>{const s=session(req);if(!s)return res.status(401).json({error:'authentication_required'});const {message,history}=req.body||{};if(typeof message!=='string'||!message.trim()||message.length>12000)return res.status(400).json({error:'invalid_message'});const prior=Array.isArray(history)?history.slice(-20):[];if(prior.some(m=>!m||!['user','assistant'].includes(m.role)||typeof m.content!=='string'||m.content.length>12000))return res.status(400).json({error:'invalid_history'});try{const response=await fetch('https://api.openai.com/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.OPENAI_API_KEY}`},body:JSON.stringify({model:'gpt-4o-mini',temperature:0.4,messages:[{role:'system',content:SYSTEM_PROMPT},...prior.map(({role,content})=>({role,content})),{role:'user',content:message}]}),timeout:45000});if(!response.ok)throw Error('upstream');const data=await response.json();const reply=data?.choices?.[0]?.message?.content;if(typeof reply!=='string')throw Error('empty');res.json({reply});}catch{res.status(502).json({error:'assistant_unavailable'});}});
+app.listen(process.env.PORT||3000,()=>console.log('TTMN independent backend running'));
